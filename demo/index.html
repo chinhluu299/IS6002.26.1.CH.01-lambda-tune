@@ -67,9 +67,11 @@ label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; wh
 .tag { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 0 6px; border-radius: 5px; color: var(--on-color); vertical-align: 1px; }
 .tag.D1 { background: var(--d1); } .tag.D2 { background: var(--d2); } .tag.D3 { background: var(--d3); }
 
-main { display: grid; grid-template-columns: minmax(0, 1fr) 430px; gap: 16px; padding: 16px 20px 40px; align-items: start; }
+/* Khung Log đang ẩn (display: none) nhưng vẫn nằm trong HTML vì mã JS còn đọc #log, #follow, #logpath, #brief.
+   Muốn hiện lại: đổi `display: none` của #console thành `display: flex` và cột lưới của main về `minmax(0, 1fr) 430px`. */
+main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px 20px 40px; align-items: start; }
 #flow { min-width: 0; }
-#console { position: sticky; top: 58px; height: calc(100vh - 74px); display: flex; flex-direction: column;
+#console { position: sticky; top: 58px; height: calc(100vh - 74px); display: none; flex-direction: column;
   background: var(--console-bg); color: var(--console-fg); border-radius: 10px; overflow: hidden; }
 #console .head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 12px; border-bottom: 1px solid #ffffff1a; font-size: 13px; }
 #console .head b { font-size: 14px; }
@@ -215,6 +217,40 @@ ol.narr .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular
 .state { font-size: 12px; white-space: nowrap; }
 .state.complete { color: var(--ok); font-weight: 600; } .state.cut { color: var(--cut); } .state.skip { color: var(--skip); } .state.run { color: var(--accent); font-weight: 600; }
 
+/* dữ liệu chi tiết của từng bước: bấm vào truy vấn / đoạn trên biểu đồ / dòng cấu hình để xem */
+.pick { cursor: pointer; }
+.qc.pick:hover { border-color: var(--accent); }
+.qc.sel { box-shadow: 0 0 0 2px var(--accent); }
+tr.pick:hover td { background: var(--accent-soft); }
+tr.sel td { background: var(--accent-soft); }
+.gantt .sg.pick:hover { stroke: var(--fg); stroke-width: 1.2; }
+.gantt .sg.sel { stroke: var(--fg); stroke-width: 2.2; }
+.hint { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.detail { border: 1px solid var(--accent); border-radius: 9px; padding: 10px 12px; margin-top: 10px; }
+.detail .dh { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.detail .dh .close { margin-left: auto; font-size: 12.5px; color: var(--accent); }
+.detail h3 { margin: 10px 0 4px; }
+.detail .follow { font-size: 12px; color: var(--muted); }
+pre.plan, pre.sql { white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; background: var(--surface-2); border-radius: 6px; padding: 8px 10px; margin: 4px 0; max-height: 420px; overflow: auto; }
+pre.sql { max-height: 240px; color: var(--muted); }
+pre.plan .pc { color: var(--muted); font-weight: 400; }
+pre.plan .jc { color: var(--accent); }
+pre.plan .fc { color: var(--muted); }
+pre.plan .px { color: var(--idx); }
+pre.plan .slowest { background: var(--cut-soft); }
+table.kv { font-size: 12.5px; }
+table.kv td, table.kv th { padding: 3px 8px; }
+table.kv td.chg { color: var(--ok); font-weight: 600; }
+.kvwrap { overflow-x: auto; }
+.kvwrap td { white-space: nowrap; }
+.nil { color: var(--muted); }
+.ixs { list-style: none; padding: 0; margin: 4px 0; font-size: 12.5px; }
+.ixs li { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.ixs li::before { content: "◆ "; color: var(--idx); }
+.ixs li.used { font-weight: 700; }
+.ixs li small { font-family: system-ui, sans-serif; color: var(--muted); font-weight: 400; }
+.qlist { font-size: 11.5px; color: var(--muted); }
+
 @media (max-width: 1150px) {
   main { grid-template-columns: minmax(0, 1fr); }
   #console { position: static; height: 55vh; }
@@ -306,6 +342,10 @@ const logEl = $('#log');
 const S = {
   job: null, stages: {}, list: [], live: false, finished: true, es: null, lastIndex: -1, lastTs: 0,
   dirty: new Set(), raf: 0, replaying: false, open: new Set(), status: null,
+  sql: {},        // SQL của 22 truy vấn (GET /api/queries)
+  defaults: null, // pg_settings ở cấu hình mặc định: {tham số: [giá trị, đơn vị, mô tả]}
+  cfgs: {},       // cấu hình đang xét (sau D3 nếu bật): {tên: {settings, indexes, rejected}}
+  pick: {},       // mục đang được bấm xem chi tiết, theo từng bước
 };
 
 // ---------------------------------------------------------------- chọn biến thể
@@ -370,7 +410,7 @@ function buildFlow(stages) {
   });
 }
 function initData(kind) {
-  if (kind === 'prompt') return { explains: {}, pairs: null, compress: null, filters: null, prompt: null, machine: null };
+  if (kind === 'prompt') return { explains: {}, plans: {}, pairs: null, compress: null, filters: null, prompt: null, machine: null };
   if (kind === 'llm') return { responses: [], calling: null, saved: null, configs: null };
   if (kind === 'd3') return { configs: null };
   if (kind === 'select') return { sel: null, built: false };
@@ -407,6 +447,7 @@ const lastOpen = (segs, kind) => { for (let i = segs.length - 1; i >= 0; i--) if
 const H = {};
 H.run_start = ev => {
   S.job = ev; S.finished = false; S.open = new Set();
+  S.defaults = null; S.cfgs = {}; S.pick = {};
   // các ô chọn hiện đúng biến thể của lần chạy đang xem
   const o = ev.options;
   $('#d1').checked = o.d1; $('#d2').checked = o.d2; $('#d3').checked = o.d3;
@@ -443,7 +484,8 @@ H.run_end = ev => {
   setRunning(false);
 };
 H.machine = (ev, st) => { st.data.machine = ev; };
-H.explain = (ev, st) => { st.data.explains[ev.q] = ev.cost; };
+H.pg_defaults = ev => { S.defaults = ev.settings; };
+H.explain = (ev, st) => { st.data.explains[ev.q] = ev.cost; st.data.plans[ev.q] = { outline: ev.outline, pairs: ev.pairs }; };
 H.join_values = (ev, st) => { st.data.pairs = ev.pairs; };
 H.filters = (ev, st) => { st.data.filters = ev; };
 H.compress = (ev, st) => { st.data.compress = ev; };
@@ -451,7 +493,7 @@ H.prompt = (ev, st) => { st.data.prompt = ev; };
 H.llm_saved = (ev, st) => { st.data.saved = ev; };
 H.llm_call = (ev, st) => { st.data.calling = ev; };
 H.llm_response = (ev, st) => { st.data.calling = null; st.data.responses.push(ev); };
-H.configs = (ev, st) => { st.data.configs = ev; };
+H.configs = (ev, st) => { st.data.configs = ev; Object.assign(S.cfgs, ev.configs); };
 
 H.select_start = (ev, st) => {
   const meta = {};
@@ -486,19 +528,19 @@ H.config_apply = (ev, st) => {
   if (st.kind === 'select') {
     const e = st.data.sel && st.data.sel.cur;
     if (!e) return;
-    e.segs.push({ kind: 'restart', a: ev.ts, b: null });
+    e.segs.push({ kind: 'restart', a: ev.ts, b: null, settings: ev.settings });
     e.applying = ev.settings.length;
-  } else if (st.kind === 'feedback' && !st.data.apply) st.data.apply = { a: ev.ts, n: ev.settings.length, b: null };
+  } else if (st.kind === 'feedback' && !st.data.apply) st.data.apply = { a: ev.ts, n: ev.settings.length, b: null, settings: ev.settings };
 };
 H.config_applied = (ev, st) => {
   if (st.kind === 'select') {
     const e = st.data.sel && st.data.sel.cur;
     if (!e) return;
     const sg = lastOpen(e.segs, 'restart');
-    if (sg) sg.b = ev.ts;
+    if (sg) { sg.b = ev.ts; sg.active = ev.active; sg.errors = ev.errors || []; }
     e.applying = null; e.errors = ev.errors || [];
   } else if (st.kind === 'feedback' && st.data.apply && st.data.apply.b == null) {
-    Object.assign(st.data.apply, { b: ev.ts, sec: ev.sec, errors: ev.errors || [] });
+    Object.assign(st.data.apply, { b: ev.ts, sec: ev.sec, errors: ev.errors || [], active: ev.active });
   }
 };
 H.index_start = (ev, st) => {
@@ -518,7 +560,7 @@ H.index_end = (ev, st) => {
 H.query_start = (ev, st) => {
   const e = st.kind === 'select' && st.data.sel && st.data.sel.cur;
   if (!e) return;
-  const sg = { kind: 'query', a: ev.ts, b: null, q: ev.q, ok: null };
+  const sg = { kind: 'query', a: ev.ts, b: null, q: ev.q, ok: null, plan: ev.plan, timeout: ev.timeout };
   e.segs.push(sg); e.runningQ = sg; e.q[ev.q] = { state: 'run' };
 };
 H.query_end = (ev, st) => {
@@ -592,7 +634,7 @@ H.select_end = (ev, st) => {
 };
 H.feedback_start = (ev, st) => { st.data.fb = ev; };
 H.analyze_start = (ev, st) => { st.data.analyze[ev.q] = { state: 'run', a: ev.ts }; };
-H.analyze_end = (ev, st) => { st.data.analyze[ev.q] = { state: ev.ok ? 'ok' : 'cut', sec: ev.sec, top: ev.top }; };
+H.analyze_end = (ev, st) => { st.data.analyze[ev.q] = { state: ev.ok ? 'ok' : 'cut', sec: ev.sec, top: ev.top, outline: ev.outline }; };
 H.feedback = (ev, st) => { st.data.final = ev; };
 H.result = (ev, st) => { st.data.r = ev; };
 
@@ -621,6 +663,98 @@ document.addEventListener('toggle', e => {
   if (e.target.open) S.open.add(k); else S.open.delete(k);
 }, true);
 
+// ---------------------------------------------------------------- dữ liệu chi tiết (bấm để xem)
+// Dùng pointerdown thay vì click: phần đang chạy được vẽ lại 4 lần mỗi giây, click có thể rơi vào phần tử vừa bị thay.
+document.addEventListener('pointerdown', ev => {
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const st = S.stages[el.dataset.stage];
+  if (!st) return;
+  const act = el.dataset.act;
+  if (act === 'pick') {
+    S.pick[st.id] = S.pick[st.id] === el.dataset.v ? null : el.dataset.v;
+  } else if (act === 'cfg') {
+    const key = st.id + ':cfg';
+    S.pick[key] = S.pick[key] === el.dataset.v ? null : el.dataset.v;
+  } else if (act === 'seg') {
+    const v = { e: Number(el.dataset.e), s: Number(el.dataset.s) };
+    const cur = S.pick[st.id];
+    S.pick[st.id] = cur && cur.e === v.e && cur.s === v.s ? null : v;
+  }
+  renderStage(st);
+});
+function setHtml(el, h) {
+  if (el && el._h !== h) { el._h = h; el.innerHTML = h; }
+}
+const UNIT_BYTES = { B: 1, kB: 1024, '8kB': 8192, MB: 1048576 };
+function fmtBytes(b) {
+  for (const [u, n] of [['GB', 2 ** 30], ['MB', 2 ** 20], ['kB', 1024]]) if (b >= n) return `${num(b / n, b % n === 0 ? 0 : 1)} ${u}`;
+  return `${b} B`;
+}
+// [giá trị, đơn vị] của pg_settings → chữ dễ đọc, vd. ["16384", "8kB"] → "128 MB"
+function fmtSetting(v) {
+  if (!v) return '—';
+  const setting = v[0], unit = v[1];
+  const n = Number(setting);
+  if (setting !== '' && !Number.isNaN(n)) {
+    if (unit in UNIT_BYTES && n >= 0) return fmtBytes(n * UNIT_BYTES[unit]);
+    if (unit) return `${setting} ${unit}`;
+  }
+  return String(setting);
+}
+const fmtCount = n => n == null ? '?' : n >= 1e4 ? compact(n) : String(Math.round(n));
+const SET_RE = /^\s*ALTER\s+SYSTEM\s+SET\s+(\w+)\s*(?:=|\bTO\b)\s*(.*?)\s*;?\s*$/i;
+// các lệnh ALTER SYSTEM SET → Map(tham số → giá trị đề xuất); đặt trùng thì lệnh sau thắng, như PostgreSQL
+function parseSets(cmds) {
+  const m = new Map();
+  for (const c of cmds || []) {
+    const r = SET_RE.exec(c);
+    if (r) m.set(r[1].toLowerCase(), r[2].replace(/^'([\s\S]*)'$/, '$1'));
+  }
+  return m;
+}
+const indexName = sql => { const m = /INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?\s+ON/i.exec(sql || ''); return m ? m[1] : ''; };
+// Bảng tham số: mặc định (pg_settings lúc đầu) → đề xuất (lệnh của LLM) → đang hiệu lực (pg_settings sau khi khởi động lại)
+function settingsTable(cmds, active) {
+  const sets = parseSets(cmds);
+  if (!sets.size) return '<div class="hint">Không có lệnh tham số: giữ cấu hình mặc định.</div>';
+  const D = S.defaults;
+  const hasActive = active && Object.keys(active).length > 0;
+  let h = `<div class="kvwrap"><table class="kv"><tr><th>Tham số</th><th>Mặc định</th><th>Đề xuất</th>${hasActive ? '<th>Đang hiệu lực</th>' : ''}</tr>`;
+  for (const [name, val] of sets) {
+    const d = D && D[name];
+    let def = '—';
+    if (d) def = esc(fmtSetting(d));
+    else if (D) def = '<span class="k-unknown">không tồn tại</span>';
+    let act = '';
+    if (hasActive) {
+      const a = active[name];
+      act = a ? `<td class="mono ${d && a[0] !== d[0] ? 'chg' : ''}">${esc(fmtSetting(a))}</td>` : '<td><span class="k-unknown">không áp dụng</span></td>';
+    }
+    h += `<tr><td class="mono" title="${esc(d ? d[2] : '')}">${esc(name)}</td><td class="mono">${def}</td><td class="mono">${esc(val)}</td>${act}</tr>`;
+  }
+  h += '</table></div>';
+  if (!D) h += '<div class="hint">Lần chạy này chưa ghi cấu hình mặc định (ghi từ bản demo mới).</div>';
+  else if (hasActive) h += '<div class="hint">“Đang hiệu lực” đọc từ pg_settings sau khi PostgreSQL khởi động lại. Rê chuột lên tên tham số để xem mô tả.</div>';
+  return h;
+}
+// Cây kế hoạch do server gửi (plan_outline): mỗi node một dòng, điều kiện join tô màu, tên chỉ mục tô tím
+function planHtml(outline) {
+  if (!outline) return '<div class="hint">Lần chạy này chưa ghi kế hoạch thực thi (ghi từ bản demo mới). Chạy lại để xem.</div>';
+  return '<pre class="plan">' + outline.map(n => {
+    const pad = '   '.repeat(n.d);
+    let t = esc(n.t);
+    if (n.x) t = t.replace(esc(n.x), `<span class="px">${esc(n.x)}</span>`);
+    let stat = '';
+    if (n.ms != null) stat = `thực tế ${num(n.ms, 1)} ms · ${fmtCount(n.arows)} dòng${n.loops > 1 ? ` · ×${n.loops} vòng lặp` : ''}`;
+    else if (n.cost != null) stat = `cost ${compact(n.cost)} · ~${fmtCount(n.rows)} dòng`;
+    const head = `${pad}${n.d ? '→ ' : ''}<b>${t}</b>${stat ? `  <span class="pc">(${stat})</span>` : ''}`;
+    const conds = (n.c || []).map(c => `\n${pad}${n.d ? '  ' : ''}  <span class="${n.j && /^(Hash Cond|Merge Cond|Join Filter|Index Cond)/.test(c) ? 'jc' : 'fc'}">${esc(c)}</span>`).join('');
+    return head + conds;
+  }).join('\n') + '</pre>';
+}
+const sqlHtml = q => S.sql[q] ? `<pre class="sql">${esc(S.sql[q].trim())}</pre>` : '<div class="hint">Không lấy được câu SQL (server cũ?).</div>';
+
 function promptHtml(text) {
   const lines = text.split('\n');
   let mode = '';
@@ -643,16 +777,32 @@ R.prompt = (st, c) => {
   const qs = S.job.queries;
   let h = '';
   if (d.machine) h += `<div>Máy chạy PostgreSQL: <b>${d.machine.memory}GB RAM, ${d.machine.cores} nhân</b></div>`;
-  h += `<h3>EXPLAIN ${qs.length} truy vấn</h3><div class="qgrid">`;
-  h += qs.map(q => { const v = d.explains[q]; return `<span class="qc ${v == null ? '' : 'ok'}">${q}<small>${v == null ? '' : compact(v)}</small></span>`; }).join('') + '</div>';
+  h += `<h3>EXPLAIN ${qs.length} truy vấn <small>chi phí ước lượng của optimizer</small></h3><div class="qgrid">`;
+  const pq = S.pick[st.id];
+  h += qs.map(q => {
+    const v = d.explains[q];
+    if (v == null) return `<span class="qc">${q}<small></small></span>`;
+    return `<span class="qc ok pick ${pq === q ? 'sel' : ''}" data-act="pick" data-stage="${st.id}" data-v="${q}" title="bấm để xem SQL và kế hoạch">${q}<small>${compact(v)}</small></span>`;
+  }).join('') + '</div>';
+  h += promptDetail(st);
   if (d.pairs) {
     const kept = new Set(((d.compress && d.compress.kept_pairs) || []).map(p => p.join('|')));
     const max = d.pairs.length ? d.pairs[0].v : 1;
-    h += `<h3>V(p) của các cặp cột join</h3><table class="bars"><tr><th>Cặp cột join p</th><th></th><th class="num">V(p)</th><th>ILP</th></tr>`;
+    // cặp p đến từ những truy vấn nào (theo kế hoạch của từng truy vấn)
+    const from = new Map();
+    for (const [q, p] of Object.entries(d.plans)) for (const x of (p.pairs || [])) {
+      const k = x.a + '|' + x.b;
+      if (!from.has(k)) from.set(k, []);
+      from.get(k).push(q);
+    }
+    const qcol = from.size > 0;
+    h += `<h3>V(p) của các cặp cột join</h3><table class="bars"><tr><th>Cặp cột join p</th><th></th><th class="num">V(p)</th>${qcol ? '<th>Từ truy vấn</th>' : ''}<th>ILP</th></tr>`;
     for (const p of d.pairs) {
       const on = kept.has(p.a + '|' + p.b);
       const mark = d.compress ? (on ? '<span class="pill ok">vào prompt</span>' : '<span class="pill skip">bỏ</span>') : '';
-      h += `<tr class="${d.compress && !on ? 'dim' : ''}"><td class="mono">${esc(p.a)} ⋈ ${esc(p.b)}</td><td class="barcell"><span class="bar" style="width:${(p.v / max * 100).toFixed(1)}%"></span></td><td class="num">${compact(p.v)}</td><td>${mark}</td></tr>`;
+      const list = (from.get(p.a + '|' + p.b) || []).sort();
+      const qs2 = qcol ? `<td class="qlist mono" title="${esc(list.join(', '))}">${esc(list.slice(0, 5).join(' '))}${list.length > 5 ? ` +${list.length - 5}` : ''}</td>` : '';
+      h += `<tr class="${d.compress && !on ? 'dim' : ''}"><td class="mono">${esc(p.a)} ⋈ ${esc(p.b)}</td><td class="barcell"><span class="bar" style="width:${(p.v / max * 100).toFixed(1)}%"></span></td><td class="num">${compact(p.v)}</td>${qs2}<td>${mark}</td></tr>`;
     }
     h += '</table>';
   }
@@ -678,6 +828,25 @@ R.prompt = (st, c) => {
   }
   c.innerHTML = h;
 };
+
+function promptDetail(st) {
+  const d = st.data, q = S.pick[st.id];
+  if (!q || d.explains[q] == null) {
+    return Object.keys(d.explains).length ? '<div class="hint">Bấm vào một truy vấn để xem câu SQL, kế hoạch mặc định của optimizer và các cặp cột join mà nó góp vào V(p).</div>' : '';
+  }
+  const p = d.plans[q] || {};
+  let h = `<div class="detail"><div class="dh"><b class="mono">${q}</b><span>chi phí ước lượng <b>${Number(d.explains[q]).toLocaleString('vi')}</b></span><span class="close pick" data-act="pick" data-stage="${st.id}" data-v="${q}">đóng ✕</span></div>`;
+  h += `<h3>Câu SQL</h3>${sqlHtml(q)}`;
+  if (p.pairs) {
+    if (p.pairs.length) {
+      h += '<h3>Cặp cột join rút ra từ kế hoạch <small>phần góp vào V(p)</small></h3><table class="kv"><tr><th>Cặp p</th><th class="num">Góp vào V(p)</th></tr>';
+      for (const x of p.pairs) h += `<tr><td class="mono">${esc(x.a)} ⋈ ${esc(x.b)}</td><td class="num">${compact(x.v)}</td></tr>`;
+      h += '</table>';
+    } else h += '<div class="hint">Kế hoạch này không có điều kiện join giữa hai cột, nên không góp gì vào V(p).</div>';
+  }
+  h += `<h3>Kế hoạch mặc định của optimizer <small>EXPLAIN · tham số mặc định · chưa có chỉ mục</small></h3>${planHtml(p.outline)}`;
+  return h + '</div>';
+}
 
 function countList(list) {
   const counts = new Map();
@@ -705,8 +874,28 @@ R.llm = (st, c) => {
   h += '<div class="cards">' + d.responses.map(r => cardHtml(st, r)).join('');
   if (d.calling) h += `<div class="card calling"><div class="ch"><b>lần ${d.calling.i}/${d.calling.k}</b><span class="pill live">đang gọi</span></div><div class="stats">${esc(d.calling.model)} · <span data-since="${d.calling.ts}"></span></div></div>`;
   h += '</div>';
+  if (d.responses.length) h += det(`${st.id}:compare`, `So sánh tham số của ${d.responses.length} cấu hình với cấu hình mặc định`, compareTable(d.responses));
   c.innerHTML = h;
 };
+// Bảng tham số × cấu hình: mỗi dòng một tham số, cột "Mặc định" lấy từ pg_settings lúc đầu
+function compareTable(responses) {
+  const sets = responses.map(r => parseSets(r.settings));
+  const count = new Map();
+  for (const m of sets) for (const n of m.keys()) count.set(n, (count.get(n) || 0) + 1);
+  if (!count.size) return '<div class="hint">Không cấu hình nào có lệnh tham số.</div>';
+  const names = [...count.keys()].sort((a, b) => count.get(b) - count.get(a) || a.localeCompare(b));
+  const D = S.defaults;
+  let h = `<div class="kvwrap"><table class="kv"><tr><th>Tham số</th><th>Mặc định</th>${responses.map(r => `<th class="mono">${esc(r.name)}</th>`).join('')}</tr>`;
+  for (const n of names) {
+    const d = D && D[n];
+    const def = d ? esc(fmtSetting(d)) : (D ? '<span class="k-unknown">không tồn tại</span>' : '—');
+    h += `<tr><td class="mono" title="${esc(d ? d[2] : '')}">${esc(n)}</td><td class="mono">${def}</td>${sets.map(m => `<td class="mono">${m.has(n) ? esc(m.get(n)) : '<span class="nil">·</span>'}</td>`).join('')}</tr>`;
+  }
+  h += '</table></div>';
+  if (!D) h += '<div class="hint">Lần chạy này chưa ghi cấu hình mặc định (ghi từ bản demo mới).</div>';
+  else h += '<div class="hint">“không tồn tại”: PostgreSQL không có tham số này (LLM bịa ra); D3 sẽ loại các lệnh đó. Rê chuột lên tên tham số để xem mô tả.</div>';
+  return h;
+}
 
 const KINDS = [
   ['unknown parameter', 'tham số không tồn tại', 'k-unknown'],
@@ -745,7 +934,7 @@ function niceStep(span) {
   for (const s of [1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600]) if (span / s <= 8) return s;
   return 1200;
 }
-function ganttSvg(s, width) {
+function ganttSvg(s, width, stId, ref) {
   const W = Math.max(width || 0, 420);
   const L = 104, Rm = 26, T = 24, rowH = 30, B = 6;
   const H = T + s.names.length * rowH + B;
@@ -764,18 +953,21 @@ function ganttSvg(s, width) {
     const best = s.best.config === n;
     g += `<text class="rowlabel ${best ? 'best' : ''}" x="${L - 10}" y="${y + rowH / 2 + 4}" text-anchor="end">${best ? '★ ' : ''}${esc(n)}</text><line class="rowline" x1="${L}" x2="${W - Rm}" y1="${y + rowH}" y2="${y + rowH}"/>`;
   });
-  for (const e of s.evals) {
+  for (let ei = 0; ei < s.evals.length; ei++) {
+    const e = s.evals[ei];
     const i = s.names.indexOf(e.config);
     if (i < 0) continue;
     const y = T + i * rowH + 5, h = rowH - 10;
     const end = e.end != null ? e.end : tNow;
     g += `<rect class="ev" x="${X(e.start).toFixed(1)}" y="${y - 1}" width="${Math.max(X(end) - X(e.start), 1).toFixed(1)}" height="${h + 2}" rx="3"/>`;
-    for (const sg of e.segs) {
+    e.segs.forEach((sg, si) => {
       const b = sg.b != null ? sg.b : end;
       const cls = sg.kind === 'query' ? (sg.b == null ? 'run' : sg.ok ? 'ok' : 'cut') : sg.kind;
       const label = sg.kind === 'query' ? `${sg.q}: ${sec(b - sg.a)}${sg.ok === false ? ' (bị ngắt)' : ''}` : sg.kind === 'index' ? `${sg.sql}: ${sec(b - sg.a)}` : `khởi động lại PostgreSQL: ${sec(b - sg.a)}`;
-      g += `<rect class="sg ${cls}" x="${X(sg.a).toFixed(1)}" y="${y}" width="${Math.max(X(b) - X(sg.a), 1).toFixed(1)}" height="${h}"><title>${esc(label)}</title></rect>`;
-    }
+      const sel = ref && ref.e === ei && ref.s === si ? 'sel' : '';
+      // vạch tối thiểu 3 px để bấm được cả truy vấn chạy rất nhanh
+      g += `<rect class="sg ${cls} pick ${sel}" data-act="seg" data-stage="${stId}" data-e="${ei}" data-s="${si}" x="${X(sg.a).toFixed(1)}" y="${y}" width="${Math.max(X(b) - X(sg.a), 3).toFixed(1)}" height="${h}"><title>${esc(label)} · bấm để xem dữ liệu lúc đó</title></rect>`;
+    });
     if (e.newBest) g += `<text class="star" x="${(X(end) + 3).toFixed(1)}" y="${y + h - 3}">★</text>`;
   }
   for (const k of s.skips) {
@@ -800,9 +992,63 @@ function lazyPlan(e) {
   }
   return plan;
 }
-function curHtml(s) {
+// Đoạn đang xem chi tiết trên biểu đồ (đoạn được bấm); null nếu chưa bấm. Không tự đổi theo truy vấn đang chạy để
+// khung chi tiết không nhảy liên tục khi đang trình bày.
+function selRef(st) {
+  const s = st && st.data.sel;
+  if (!s) return null;
+  const p = S.pick[st.id];
+  if (p && s.evals[p.e] && s.evals[p.e].segs[p.s]) return { e: p.e, s: p.s };
+  return null;
+}
+function lastQuerySeg(e, q) {
+  for (let si = e.segs.length - 1; si >= 0; si--) if (e.segs[si].kind === 'query' && e.segs[si].q === q) return si;
+  return -1;
+}
+function selDetailHtml(st) {
+  const s = st.data.sel;
+  const ref = selRef(st);
+  if (!s || !ref) return '';
+  const e = s.evals[ref.e], sg = e.segs[ref.s];
+  const back = `<span class="close pick" data-act="seg" data-stage="${st.id}" data-e="${ref.e}" data-s="${ref.s}">đóng ✕</span>`;
+  const head = what => `<div class="dh"><b class="mono">${esc(e.config)}</b><span>${esc(e.phase)}</span>${what}<span>lúc ${num(sg.a - s.start, 1)} s</span>${back}</div>`;
+  let h = '<div class="detail">';
+  if (sg.kind === 'query') {
+    const info = e.q[sg.q];
+    const t = sg.b == null ? null : (info && info.sec != null ? info.sec : sg.b - sg.a);
+    const state = sg.b == null ? 'đang chạy…' : sg.ok ? `xong sau <b>${sec(t)}</b>` : `<span style="color:var(--cut)">bị ngắt sau ${sec(t)}</span>`;
+    h += head(`<span>truy vấn <b class="mono">${esc(sg.q)}</b> · ${state}</span>`);
+    const made = [];
+    for (let i = 0; i < ref.s; i++) { const x = e.segs[i]; if (x.kind === 'index' && x.b != null && x.ok !== false) made.push(x.sql); }
+    const used = new Set((sg.plan || []).map(n => n.x).filter(Boolean));
+    h += `<h3>Chỉ mục đã có lúc đó <small>${made.length} chỉ mục, tạo lười trong lượt này</small></h3>`;
+    if (made.length) {
+      h += '<ul class="ixs">' + made.map(sql => {
+        const nm = indexName(sql), lab = (e.indexes[sql] || {}).label || nm, u = used.has(nm);
+        return `<li class="${u ? 'used' : ''}">${esc(lab)} <small>${esc(nm)}${u ? ' · được dùng trong kế hoạch dưới đây' : ''}</small></li>`;
+      }).join('') + '</ul>';
+    } else h += '<div class="hint">Chưa có chỉ mục nào: các bảng chỉ có dữ liệu gốc.</div>';
+    h += `<h3>Kế hoạch PostgreSQL chọn lúc đó <small>EXPLAIN ngay trước khi chạy, dưới tham số và chỉ mục của ${esc(e.config)}</small></h3>${planHtml(sg.plan)}`;
+    h += det(`${st.id}:sql:${sg.q}`, `Câu SQL của ${esc(sg.q)}`, sqlHtml(sg.q));
+  } else if (sg.kind === 'index') {
+    const ix = e.indexes[sg.sql] || {};
+    const needers = Object.entries(e.needs || {}).filter(([, l]) => l.includes(sg.sql)).map(([q]) => q);
+    h += head(`<span>tạo chỉ mục <b class="mono">${esc(ix.label || indexName(sg.sql))}</b> · ${sg.b == null ? 'đang tạo…' : sec(sg.b - sg.a)}</span>`);
+    h += `<pre class="sql">${esc(sg.sql)}</pre>`;
+    h += `<div>Bảng khoảng <b>${compact(ix.cost)}</b> dòng. Tạo ngay trước truy vấn đầu tiên cần nó trong thứ tự của Alg. 4; được dùng bởi: <span class="mono">${esc(needers.join(', ') || '—')}</span>.</div>`;
+  } else {
+    const cmds = sg.settings || (S.cfgs[e.config] || {}).settings || [];
+    h += head(`<span>áp dụng ${parseSets(cmds).size} tham số + khởi động lại PostgreSQL · ${sg.b == null ? 'đang khởi động…' : sec(sg.b - sg.a)}</span>`);
+    h += settingsTable(cmds, sg.active);
+    if (sg.errors && sg.errors.length) h += `<div class="warnbox">PostgreSQL từ chối ${sg.errors.length} lệnh:<br>${sg.errors.map(esc).join('<br>')}</div>`;
+  }
+  return h + '</div>';
+}
+function curHtml(s, stId) {
   const e = s.cur || s.evals[s.evals.length - 1];
   if (!e) return '<div class="empty">Chưa có lượt đánh giá nào.</div>';
+  const ei = s.evals.indexOf(e);
+  const ref = selRef(S.stages[stId]);
   const running = e.end == null && s.cur === e;
   const rq = running && e.runningQ ? Math.max(0, nowTs() - e.runningQ.a) : 0;
   const used = Math.min(e.used + rq, Math.max(e.t, 0));
@@ -820,7 +1066,10 @@ function curHtml(s) {
     const state = info ? info.state : (e.end != null ? 'never' : '');
     const n = (before[q] || []).length;
     const ix = n ? `<i class="ix" title="${esc((before[q] || []).map(x => (e.indexes[x] || {}).label).join(', '))}">+${n}</i>` : '';
-    h += `<span class="qc ${state}">${q}${ix}<small>${info && info.sec != null ? num(info.sec) : ''}</small></span>`;
+    const si = lastQuerySeg(e, q);
+    const pickAttr = si >= 0 ? ` data-act="seg" data-stage="${stId}" data-e="${ei}" data-s="${si}" title="bấm để xem kế hoạch và chỉ mục lúc ${q} chạy"` : '';
+    const sel = si >= 0 && ref && ref.e === ei && ref.s === si ? 'sel' : '';
+    h += `<span class="qc ${state} ${si >= 0 ? 'pick' : ''} ${sel}"${pickAttr}>${q}${ix}<small>${info && info.sec != null ? num(info.sec) : ''}</small></span>`;
   }
   h += '</div>';
   if (e.order) {
@@ -842,15 +1091,26 @@ function metricsHtml(s) {
   return h;
 }
 const STATE = { idle: 'chưa chạy', run: 'đang chạy', complete: 'xong hết', cut: 'bị ngắt', skip: 'bỏ qua' };
-function metaHtml(s) {
+function metaHtml(s, stId) {
+  const pc = S.pick[stId + ':cfg'];
+  const rowAttr = n => S.cfgs[n] ? ` data-act="cfg" data-stage="${stId}" data-v="${esc(n)}"` : '';
+  const rowCls = n => (S.cfgs[n] ? 'pick ' : '') + (pc === n ? 'sel ' : '');
   let h = '<table><tr><th>Cấu hình</th><th class="num">Tham số</th><th class="num">Chỉ mục</th><th class="num">Xong</th><th class="num">Thời gian</th><th>Trạng thái</th></tr>';
-  if (s.incumbent) h += `<tr class="${s.best.config === s.incumbent.config ? 'best' : ''}"><td>${s.best.config === s.incumbent.config ? '★ ' : ''}${esc(s.incumbent.config)} (b)</td><td class="num">—</td><td class="num">—</td><td class="num">${s.total}/${s.total}</td><td class="num">${sec(s.incumbent.time)}</td><td><span class="state complete">incumbent</span></td></tr>`;
+  if (s.incumbent) { const n = s.incumbent.config; h += `<tr class="${rowCls(n)}${s.best.config === n ? 'best' : ''}"${rowAttr(n)}><td>${s.best.config === n ? '★ ' : ''}${esc(n)} (b)</td><td class="num">—</td><td class="num">—</td><td class="num">${s.total}/${s.total}</td><td class="num">${sec(s.incumbent.time)}</td><td><span class="state complete">incumbent</span></td></tr>`; }
   for (const n of s.names) {
     const m = s.meta[n], cfg = s.cfg[n] || {};
     const best = s.best.config === n;
-    h += `<tr class="${best ? 'best' : ''}" title="${m.updates} lượt đánh giá"><td>${best ? '★ ' : ''}${esc(n)}</td><td class="num">${cfg.settings}</td><td class="num">${cfg.indexes}</td><td class="num">${m.done}/${s.total}</td><td class="num">${sec(m.time)}</td><td><span class="state ${m.state}">${STATE[m.state]}</span></td></tr>`;
+    h += `<tr class="${rowCls(n)}${best ? 'best' : ''}" title="${m.updates} lượt đánh giá · bấm để xem tham số và chỉ mục"${rowAttr(n)}><td>${best ? '★ ' : ''}${esc(n)}</td><td class="num">${cfg.settings}</td><td class="num">${cfg.indexes}</td><td class="num">${m.done}/${s.total}</td><td class="num">${sec(m.time)}</td><td><span class="state ${m.state}">${STATE[m.state]}</span></td></tr>`;
   }
-  return h + '</table>';
+  h += '</table>';
+  const cfg = pc && S.cfgs[pc];
+  if (!cfg) return h + '<div class="hint">Bấm vào một dòng để xem tham số (mặc định → đề xuất → đang hiệu lực) và chỉ mục của cấu hình đó.</div>';
+  let active = null;  // giá trị đang hiệu lực đọc ở lần khởi động lại gần nhất với cấu hình này
+  for (const e of s.evals) if (e.config === pc) for (const x of e.segs) if (x.kind === 'restart' && x.active) active = x.active;
+  h += `<div class="detail"><div class="dh"><b class="mono">${esc(pc)}</b><span>${parseSets(cfg.settings).size} tham số · ${cfg.indexes.length} chỉ mục</span><span class="close pick" data-act="cfg" data-stage="${stId}" data-v="${esc(pc)}">đóng ✕</span></div>`;
+  h += settingsTable(cfg.settings, active);
+  h += '<h3>Chỉ mục</h3>' + (cfg.indexes.length ? `<pre class="sql">${esc(cfg.indexes.join('\n'))}</pre>` : '<div class="hint">Không có chỉ mục.</div>');
+  return h + '</div>';
 }
 function narrHtml(s) {
   return s.narr.slice().reverse().map(n => `<li class="${n.cls}"><span class="t">${num(n.ts, 1)} s</span>${n.text}</li>`).join('');
@@ -859,12 +1119,12 @@ R.select = (st, c) => {
   const s = st.data.sel;
   if (!s) { c.innerHTML = '<div class="empty">Đang chuẩn bị…</div>'; return; }
   if (!st.data.built) {
-    c.innerHTML = `<div class="metrics"></div><div class="gantt"></div>${LEGEND}<div class="cur"></div><div class="two"><div><h3>Diễn biến</h3><ol class="narr"></ol></div><div><h3>Bảng 2: thông tin từng cấu hình</h3><div class="meta"></div></div></div>`;
+    c.innerHTML = `<div class="metrics"></div><div class="gantt"></div>${LEGEND}<div class="hint">Bấm vào một đoạn trên biểu đồ (truy vấn, tạo chỉ mục, khởi động lại) hoặc một ô truy vấn bên dưới để xem dữ liệu lúc đó: kế hoạch PostgreSQL chọn, chỉ mục đã có, tham số đang hiệu lực.</div><div class="qdetail"></div><div class="cur"></div><div class="two"><div><h3>Diễn biến</h3><ol class="narr"></ol></div><div><h3>Bảng 2: thông tin từng cấu hình</h3><div class="meta"></div></div></div>`;
     st.data.built = true;
   }
   renderSelectLive(st);
   $('.narr', c).innerHTML = narrHtml(s);
-  $('.meta', c).innerHTML = metaHtml(s);
+  setHtml($('.meta', c), metaHtml(s, st.id));
 };
 function renderSelectLive(st) {
   const s = st.data.sel;
@@ -872,8 +1132,9 @@ function renderSelectLive(st) {
   if (!s || !st.data.built) return;
   $('.metrics', c).innerHTML = metricsHtml(s);
   const g = $('.gantt', c);
-  g.innerHTML = ganttSvg(s, g.clientWidth);
-  $('.cur', c).innerHTML = curHtml(s);
+  g.innerHTML = ganttSvg(s, g.clientWidth, st.id, selRef(st));
+  $('.cur', c).innerHTML = curHtml(s, st.id);
+  setHtml($('.qdetail', c), selDetailHtml(st));  // chỉ vẽ lại khi nội dung đổi, để không mất vị trí cuộn
 }
 
 function feedbackPromptHtml(text) {
@@ -893,18 +1154,28 @@ R.feedback = (st, c) => {
     const ixs = d.ix.reduce((a, x) => a + x.sec, 0);
     h += `<div class="legend" style="margin-top:4px"><span>${d.apply.b == null ? 'đang áp dụng tham số của b và khởi động lại PostgreSQL…' : `áp dụng ${d.apply.n} tham số, khởi động lại ${sec(d.apply.sec, 1)}`}</span>${d.ix.length ? `<span>tạo sẵn ${d.ix.length} chỉ mục trong ${sec(ixs, 1)}</span>` : ''}</div>`;
   }
+  h += det(`${st.id}:bset`, 'Tham số của b: mặc định → đề xuất → đang hiệu lực', settingsTable(fb.settings, d.apply && d.apply.active));
   const qs = S.job.queries;
   const slow = new Set((d.final && d.final.slow) || []);
   let max = 0;
   for (const q of qs) { const a = d.analyze[q]; if (a && a.sec) max = Math.max(max, a.sec); }
-  h += `<h3>EXPLAIN ANALYZE từng truy vấn dưới b</h3><table class="bars"><tr><th>Truy vấn</th><th></th><th class="num">Thời gian</th><th>Toán tử tốn thời gian nhất</th></tr>`;
+  // truy vấn đang xem kế hoạch thực tế: truy vấn được bấm, mặc định là truy vấn chậm nhất
+  const pq = S.pick[st.id] || (d.final && d.final.slow && d.final.slow[0]) || null;
+  h += `<h3>EXPLAIN ANALYZE từng truy vấn dưới b <small>bấm một dòng để xem kế hoạch thực tế</small></h3><table class="bars"><tr><th>Truy vấn</th><th></th><th class="num">Thời gian</th><th>Toán tử tốn thời gian nhất</th></tr>`;
   for (const q of qs) {
     const a = d.analyze[q];
     const w = a && a.sec != null && max > 0 ? a.sec / max * 100 : (a && a.state === 'run' ? 100 : 0);
     const cls = !a ? '' : a.state === 'run' ? 'run' : a.state === 'cut' ? 'cut' : slow.has(q) ? 'slow' : '';
-    h += `<tr class="${slow.has(q) ? 'slow' : ''} ${!a ? 'dim' : ''}"><td class="mono">${q}</td><td class="barcell"><span class="bar ${cls}" style="width:${w.toFixed(1)}%"></span></td><td class="num">${a && a.sec != null ? sec(a.sec) : ''}</td><td class="top">${a && a.top && slow.has(q) ? esc(a.top) : ''}</td></tr>`;
+    const can = a && a.state !== 'run';
+    h += `<tr class="${slow.has(q) ? 'slow' : ''} ${!a ? 'dim' : ''} ${can ? 'pick' : ''} ${can && pq === q ? 'sel' : ''}"${can ? ` data-act="pick" data-stage="${st.id}" data-v="${q}"` : ''}><td class="mono">${q}</td><td class="barcell"><span class="bar ${cls}" style="width:${w.toFixed(1)}%"></span></td><td class="num">${a && a.sec != null ? sec(a.sec) : ''}</td><td class="top">${a && a.top && slow.has(q) ? esc(a.top) : ''}</td></tr>`;
   }
   h += '</table>';
+  const pa = pq && d.analyze[pq];
+  if (pa && pa.state !== 'run') {
+    h += `<div class="detail"><div class="dh"><b class="mono">${esc(pq)}</b><span>${pa.sec != null ? `chạy thật ${sec(pa.sec)}` : 'quá thời gian'}${slow.has(pq) ? ' · một trong 3 truy vấn chậm nhất, được gửi cho LLM' : ''}</span></div>`;
+    h += `<h3>Kế hoạch thực tế <small>EXPLAIN ANALYZE dưới cấu hình b: thời gian và số dòng thật của từng toán tử</small></h3>${planHtml(pa.outline)}`;
+    h += det(`${st.id}:sql:${pq}`, `Câu SQL của ${esc(pq)}`, sqlHtml(pq)) + '</div>';
+  }
   if (d.final) h += `<h3>Phần ghép vào sau prompt gốc</h3><pre class="prompt">${feedbackPromptHtml(d.final.appended)}</pre>`;
   c.innerHTML = h;
 };
@@ -925,7 +1196,9 @@ R.result = (st, c) => {
     h += `<tr><td>Chính thức</td><td class="mono">${esc(r.official.best)}</td><td class="num">${sec(r.official.best_time)}</td><td class="num">${sec(r.official.tuning_time, 0)}</td></tr></table>`;
   }
   const cfg = r.best_config;
-  h += `<h3>Cấu hình được chọn</h3><pre class="cmds">${esc(cfg.settings.concat(cfg.indexes).join('\n') || '(cấu hình mặc định)')}</pre>`;
+  h += `<h3>Cấu hình được chọn <small>${parseSets(cfg.settings).size} tham số · ${cfg.indexes.length} chỉ mục</small></h3>${settingsTable(cfg.settings)}`;
+  if (cfg.indexes.length) h += `<h3>Chỉ mục</h3><pre class="sql">${esc(cfg.indexes.join('\n'))}</pre>`;
+  h += det('result:cmds', 'Toàn bộ lệnh SQL', `<pre class="cmds">${esc(cfg.settings.concat(cfg.indexes).join('\n') || '(cấu hình mặc định)')}</pre>`);
   c.innerHTML = h;
 };
 
@@ -1064,6 +1337,7 @@ addEventListener('resize', () => {
 (async function init() {
   syncPresets();
   $('#presets button[data-p="111"]').click();
+  try { S.sql = await (await fetch('/api/queries')).json(); } catch (e) { /* server cũ: không có SQL để hiện */ }
   const s = await refreshStatus();
   await refreshRuns();
   if (s && s.current) {

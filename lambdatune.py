@@ -101,7 +101,18 @@ class PG:
         except psycopg2.errors.QueryCanceled:
             return time.time() - t0, False
         finally:
-            self.sql("RESET statement_timeout")
+            self.reset_timeout()
+
+    def reset_timeout(self):
+        """RESET statement_timeout. Khi truy vấn vừa chạy xong sát đúng lúc hết giờ, lệnh hủy có thể đến muộn và rơi
+        vào chính lệnh RESET (QueryCanceled ngay trong `finally`); lệnh hủy chỉ trúng một lần nên thử lại là xong."""
+        for _ in range(3):
+            try:
+                self.sql("RESET statement_timeout")
+                return
+            except psycopg2.errors.QueryCanceled:
+                pass
+        self.sql("RESET statement_timeout")
 
     def run_workload(self, queries, timeout=math.inf):
         """Chạy lần lượt mọi truy vấn, tổng thời gian tối đa `timeout`. Trả về (số giây, xong hết?)."""
@@ -178,7 +189,7 @@ class PG:
 
 
 # ============================================================================= §3 Sinh prompt
-TEMPLATE = """Recommend some configuration parameters for {dbms} to optimize the system's performance. Parameters might include system-level configurations, like memory, query optimizer or physical design configurations, like index recommendations.
+TEMPLATE = """Recommend some configuration parameters for {dbms} to optimize the system's performance. Parameters might include system-level configurations, like memory, query optimizer or physical design configurations, like index recommendations. Must both them!
 
 {workload}
 
@@ -397,7 +408,7 @@ def generate_prompt(db, queries, memory_gb, cores, budget=math.inf, dbms="Postgr
 
 
 # ============================================================================= Alg. 1: gọi LLM
-def ask_llm(prompt, k=5, model="gpt-4", temperature=None):
+def ask_llm(prompt, k=5, model="gpt-4", temperature=0.7):
     """Gọi LLM k lần với cùng một prompt; các cấu hình khác nhau nhờ lấy mẫu ngẫu nhiên của LLM (bài báo: GPT-4).
     Dùng API chuẩn OpenAI (/chat/completions); key và endpoint lấy từ OPENAI_API_KEY, OPENAI_BASE_URL."""
     from openai import OpenAI
@@ -425,37 +436,43 @@ Index = namedtuple("Index", "sql table columns")  # vd. ("CREATE INDEX ON lineit
 
 def commands_from_json(text):
     """Danh sách lệnh trong JSON {"commands": [...]} của phản hồi; None nếu phản hồi không chứa JSON đúng dạng."""
-    match = re.search(r"\{.*\}", text, re.S)
+    match = re.search(r'\{\s*"commands"', text)
     if match is None:
         return None
     try:
-        data = json.loads(match.group(0))
-        return data["commands"]
-    except (ValueError, KeyError, TypeError):
+        data, _ = json.JSONDecoder().raw_decode(text, match.start())  # chỉ đọc đúng đối tượng JSON, bỏ qua chữ phía sau
+    except ValueError:
         return None
+    if not isinstance(data.get("commands"), list):
+        return None
+    return [c for c in data["commands"] if isinstance(c, str)]
 
 
 def parse_config(text):
     """Phản hồi LLM → cấu hình (settings, indexes): danh sách lệnh ALTER SYSTEM SET và danh sách Index."""
-    # Bước 1: bỏ phần suy luận <think>...</think> mà một số mô hình (vd. Qwen3) trả kèm
+    # Bước 1: bỏ phần suy luận <think>...</think>, kể cả khi thiếu thẻ mở hoặc thẻ đóng
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"^.*</think>", "", text, flags=re.S)
+    text = re.sub(r"<think>.*", "", text, flags=re.S)
 
     # Bước 2: lấy các lệnh từ JSON; không phải JSON thì tìm lệnh SQL ngay trong văn bản
+    # (mỗi lệnh dừng ở ; hoặc cuối dòng hoặc dấu ` hoặc ")
     commands = commands_from_json(text)
     if commands is None:
-        commands = re.findall(r"(?:ALTER SYSTEM SET|CREATE INDEX)[^;]+", text, re.I)
+        commands = re.findall(r'(?:ALTER\s+SYSTEM\s+SET|CREATE\s+(?:UNIQUE\s+)?INDEX|^\s*SET)\s[^;\n`"]+', text, re.I | re.M)
 
     # Bước 3: phân loại từng lệnh
     settings = []
     indexes = []
     for c in commands:
         c = c.strip().rstrip(";")
-        ix = re.match(r"CREATE\s+(?:UNIQUE\s+)?INDEX\b.*?\bON\s+(\w+)\s*(?:USING\s+\w+\s*)?\(([^)]*)\)", c, re.I | re.S)
+        ix = re.match(r"CREATE\s+(?:UNIQUE\s+)?INDEX\b.*?\bON\s+(?:ONLY\s+)?(?:\w+\.)?(\w+)\s*(?:USING\s+\w+\s*)?\(([^)]*)\)", c, re.I | re.S)
         if ix is not None:
             table = ix.group(1)
             columns = []
             for part in ix.group(2).split(","):
-                columns.append(part.split()[0])  # "l_orderkey DESC" → "l_orderkey"
+                if part.strip():
+                    columns.append(part.split()[0])  # "l_orderkey DESC" → "l_orderkey"
             indexes.append(Index(c, table, tuple(columns)))
         elif re.match(r"(ALTER\s+SYSTEM\s+)?SET\s", c, re.I):
             # "SET x = y" cũng được đổi thành ALTER SYSTEM SET
@@ -486,18 +503,40 @@ def compute_order_dp(needs, cost):
         z = sum(missing_costs)
         return z * (n - len(before)) / n
 
-    for size in range(1, n + 1):  # tập con theo kích thước tăng dần
+    # Ví dụ dùng trong các comment bên dưới (n = 3):
+    #   needs = [{A}, {A, B}, {C}]   (truy vấn 0 cần A, truy vấn 1 cần A và B, truy vấn 2 cần C)
+    #   cost:   A = 1, B = 5, C = 2
+    # Tập con cỡ 1 cho kết quả: dp_cost[{0}] = 1, dp_cost[{1}] = 6, dp_cost[{2}] = 2
+
+    # Duyệt tập con theo kích thước tăng dần: khi tính tập S thì mọi tập ít hơn S một phần tử đã có kết quả
+    for size in range(1, n + 1):  # size = 1, 2, 3
+        # combo = một cách chọn `size` truy vấn khác nhau, vd. size = 2 → (0, 1), (0, 2), (1, 2)
         for combo in combinations(range(n), size):
+            # đổi tuple → frozenset để làm khóa dict, vd. (0, 1) → {0, 1}
             subset = frozenset(combo)
+            # lấy một truy vấn bất kỳ trong S (chọn min cho cố định), vd. {0, 1} → 0
             any_query = min(subset)
+            # chỉ mục đã có sau khi chạy S = chỉ mục của (S bớt truy vấn đó) ∪ chỉ mục truy vấn đó cần
+            # vd. created[{0, 1}] = created[{1}] | needs[0] = {A, B} | {A} = {A, B}
             created[subset] = created[subset - {any_query}] | needs[any_query]
+            # chưa tìm được thứ tự nào cho S → khởi tạo vô cùng để lần so sánh đầu tiên luôn được nhận
             dp_cost[subset] = math.inf
-            for last in sorted(subset):  # thử từng truy vấn làm truy vấn cuối của S
+            # thử từng truy vấn `last` làm truy vấn chạy CUỐI trong S (sorted để kết quả cố định khi hòa)
+            for last in sorted(subset):  # vd. S = {0, 1} → last = 0, rồi last = 1
+                # các truy vấn chạy trước `last`, vd. S = {0, 1}, last = 1 → rest = {0}
                 rest = subset - {last}
+                # chi phí = cách tốt nhất để chạy rest (đã tính ở vòng size − 1) + chi phí chạy last ngay sau rest
+                # vd. last = 0: dp_cost[{1}] + query_cost(0, {1}) = 6 + 0         = 6     (A đã có nhờ truy vấn 1)
+                #     last = 1: dp_cost[{0}] + query_cost(1, {0}) = 1 + 5 · 2/3   ≈ 4.33  (chỉ còn thiếu B)
                 c = dp_cost[rest] + query_cost(last, rest)
+                # rẻ hơn cách tốt nhất đang có cho S thì ghi nhận
                 if c < dp_cost[subset]:
+                    # vd. last = 0 → dp_cost[{0, 1}] = 6, sau đó last = 1 rẻ hơn → dp_cost[{0, 1}] = 4.33
                     dp_cost[subset] = c
+                    # thứ tự tốt nhất của S = thứ tự tốt nhất của rest rồi tới last, vd. [0] + [1] = [0, 1]
                     dp_order[subset] = dp_order[rest] + [last]
+    # S = toàn bộ truy vấn → thứ tự tối ưu cho cả workload
+    # vd. dp_cost[{0, 1, 2}] = 4.0 với thứ tự [0, 2, 1]: truy vấn 1 cần B (đắt nhất) nên bị đẩy về cuối
     return dp_order[frozenset(range(n))]
 
 
@@ -533,13 +572,13 @@ def find_optimal_order(Q, I, cost, max_units=13):
     """§5.4: gom các truy vấn có cùng tập chỉ mục thành một nhóm; nếu còn > 13 nhóm thì gom bằng K-Means.
     DP (Alg. 4) sắp thứ tự các nhóm; truy vấn trong một nhóm chạy liền nhau."""
     # Bước 1: các truy vấn có cùng tập chỉ mục vào chung một nhóm
-    groups = {}
-    for q in Q:
-        key = frozenset(I[q])
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(q)
-    units = list(groups.values())
+    groups = {}  # khóa = tập chỉ mục, giá trị = các truy vấn dùng đúng tập đó
+    for q in Q:  # vd. Q = ["q1", "q2", "q3"], I = {"q1": {A}, "q2": {A, B}, "q3": {A}}
+        key = frozenset(I[q])  # tập chỉ mục q cần (frozenset để làm khóa dict được), vd. q1 → {A}
+        if key not in groups:  # gặp tập chỉ mục này lần đầu
+            groups[key] = []  # tạo nhóm rỗng, vd. groups = {{A}: []}
+        groups[key].append(q)  # thêm q vào nhóm, hết vòng: {{A}: ["q1", "q3"], {A, B}: ["q2"]}
+    units = list(groups.values())  # bỏ khóa, chỉ giữ các nhóm: [["q1", "q3"], ["q2"]]
 
     # Bước 2: còn quá nhiều nhóm thì gom lại bằng K-Means (DP có độ phức tạp 2^n)
     if len(units) > max_units:
