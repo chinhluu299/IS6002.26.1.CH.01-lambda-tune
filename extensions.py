@@ -155,36 +155,36 @@ def filter_values(queries, plans, tables):
 
     queries và plans có cùng thứ tự. Trả về {"bảng.cột": (V(f), "bảng.cột: <, BETWEEN")}.
     """
-    value = {}  # cột f → V(f)
-    ops = {}    # cột f → các toán tử dùng với f
+    value = {}  # cột f → V(f), vd. {"lineitem.l_shipdate": 150000.0}
+    ops = {}    # cột f → các toán tử dùng với f, vd. {"lineitem.l_shipdate": {">=", "<"}}
 
-    for sql, plan in zip(queries, plans):
-        predicates = filter_predicates(sql, tables)
-        for node in walk(plan):
+    for sql, plan in zip(queries, plans):  # từng cặp (câu SQL, kế hoạch EXPLAIN JSON của nó)
+        predicates = filter_predicates(sql, tables)  # vd. Q6 → {"lineitem.l_shipdate": {">=", "<"}, "lineitem.l_discount": {"BETWEEN"}, ...}
+        for node in walk(plan):  # mọi node của cây kế hoạch: Aggregate, Seq Scan, Hash Join, ...
             relation = node.get("Relation Name")  # None nếu node không quét bảng
-            condition = node.get("Filter", "") + " " + node.get("Index Cond", "") + " " + node.get("Recheck Cond", "")
-            for f, f_ops in predicates.items():
-                table, column = f.split(".")
-                if table != relation:
+            condition = node.get("Filter", "") + " " + node.get("Index Cond", "") + " " + node.get("Recheck Cond", "")  # vd. "((l_shipdate >= '1994-01-01'::date) AND (l_discount >= 0.05) ...)"
+            for f, f_ops in predicates.items():  # vd. f = "lineitem.l_shipdate", f_ops = {">=", "<"}
+                table, column = f.split(".")  # → "lineitem", "l_shipdate"
+                if table != relation:  # node này không quét bảng của f → bỏ
                     continue
-                if re.search(r"\b" + column + r"\b", condition) is None:
+                if re.search(r"\b" + column + r"\b", condition) is None:  # điều kiện của node không nhắc tới cột f → bỏ
                     continue
-                if f not in value:
+                if f not in value:  # gặp cột f lần đầu
                     value[f] = 0.0
                     ops[f] = set()
-                value[f] = value[f] + node["Total Cost"]
-                ops[f].update(f_ops)
+                value[f] = value[f] + node["Total Cost"]  # cộng chi phí của node quét này, vd. 0 + 150000 = 150000
+                ops[f].update(f_ops)  # gộp toán tử từ mọi truy vấn, vd. {">="} ∪ {"<"} = {">=", "<"}
 
     # Viết mỗi snippet lọc thành một dòng "bảng.cột: toán tử, toán tử"
     snippets = {}
     for f in value:
         ops_in_order = []
-        for op in ORDER:
+        for op in ORDER:  # xếp toán tử theo thứ tự cố định để prompt ổn định giữa các lần chạy
             if op in ops[f]:
-                ops_in_order.append(op)
-        line = f + ": " + ", ".join(ops_in_order)
-        snippets[f] = (value[f], line)
-    return snippets
+                ops_in_order.append(op)  # vd. {"<", ">="} → ["<", ">="]
+        line = f + ": " + ", ".join(ops_in_order)  # vd. "lineitem.l_shipdate: <, >="
+        snippets[f] = (value[f], line)  # vd. (150000.0, "lineitem.l_shipdate: <, >=")
+    return snippets  # {"bảng.cột": (V(f), dòng snippet)}; compress() sẽ chọn snippet theo V(f)
 
 
 def human(n):
@@ -273,18 +273,18 @@ def node_time(node, processes):
 
 def describe_node(node, self_time):
     """Một dòng mô tả node, vd. "Seq Scan on lineitem [Filter: ...] (rows=..., self time 0.84 s)"."""
-    label = node["Node Type"]
-    if "Relation Name" in node:
-        label = label + " on " + node["Relation Name"]
-    if "Index Name" in node:
-        label = label + " using " + node["Index Name"]
-    for key in ("Hash Cond", "Merge Cond", "Index Cond", "Join Filter", "Filter"):
+    label = node["Node Type"]  # loại toán tử, vd. "Seq Scan", "Hash Join", "Aggregate"
+    if "Relation Name" in node:  # node quét bảng
+        label = label + " on " + node["Relation Name"]  # → "Seq Scan on lineitem"
+    if "Index Name" in node:  # node có dùng chỉ mục
+        label = label + " using " + node["Index Name"]  # → "Index Scan on orders using idx_o_orderkey"
+    for key in ("Hash Cond", "Merge Cond", "Index Cond", "Join Filter", "Filter"):  # các loại điều kiện, ưu tiên từ trái sang
         if key in node:
-            label = label + f" [{key}: {node[key][:100]}]"
+            label = label + f" [{key}: {node[key][:100]}]"  # cắt còn 100 ký tự, vd. " [Filter: ((l_shipdate >= ...)]"
             break  # chỉ in điều kiện đầu tiên tìm thấy
-    rows = node.get("Actual Rows", 0) * node.get("Actual Loops", 1)
-    label = label + f" (rows={rows}, self time {max(self_time, 0):.2f} s)"
-    return label
+    rows = node.get("Actual Rows", 0) * node.get("Actual Loops", 1)  # số dòng mỗi loop × số loop, vd. 38000 × 3 = 114000
+    label = label + f" (rows={rows}, self time {max(self_time, 0):.2f} s)"  # thời gian âm (do sai số đo) in thành 0.00
+    return label  # vd. "Seq Scan on lineitem [Filter: ...] (rows=114000, self time 0.84 s)"
 
 
 def collect_nodes(node, processes, result):
@@ -329,7 +329,7 @@ def explain_analyze(db, sql, timeout):
     except psycopg2.errors.QueryCanceled:
         return None
     finally:
-        db.sql("RESET statement_timeout")
+        db.reset_timeout()
 
 
 def slowest_queries(times, top):

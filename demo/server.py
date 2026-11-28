@@ -15,6 +15,12 @@ Demo gọi đúng các hàm của lambdatune.py, extensions.py và run.py, với
     print của lambdatune, extensions, run                    các dòng log sẵn có (dòng trace của Alg. 2, D3, ...)
 Hàm bọc chỉ ghi sự kiện rồi gọi hàm gốc với nguyên tham số, nên kết quả giống khi chạy run.py.
 
+Để trang web hiện được dữ liệu của từng bước, demo đọc thêm (ngoài phần được đo giờ của từng truy vấn):
+    pg_settings lúc đầu (cấu hình mặc định) và sau mỗi lần khởi động lại (giá trị tham số đang có hiệu lực)
+    EXPLAIN của mỗi truy vấn ngay trước khi chạy: kế hoạch PostgreSQL chọn dưới cấu hình và chỉ mục lúc đó
+    cây kế hoạch của EXPLAIN (bước sinh prompt) và EXPLAIN ANALYZE (D2)
+Các lệnh này chỉ đọc, chạy ngoài khoảng thời gian được đo của truy vấn; mỗi lượt đánh giá chậm thêm vài chục ms.
+
 Chế độ LLM: "đã lưu" đọc phản hồi của lần chạy chính thức trong configs*/ (không gọi API); "gọi thật" gọi ask_llm như
 run.py, cần OPENAI_API_KEY, OPENAI_BASE_URL, LLM_MODEL trong .env.
 
@@ -120,6 +126,63 @@ def jsonable(value):
 
 def first_line(error):
     return str(error).strip().splitlines()[0]
+
+
+# ============================================================================= dữ liệu chi tiết cho trang web
+SET_NAME = re.compile(r"\s*ALTER\s+SYSTEM\s+SET\s+(\w+)", re.I)
+CONDITION_KEYS = ("Hash Cond", "Merge Cond", "Join Filter", "Index Cond", "Recheck Cond", "Filter")
+JOIN_KEYS = ("Hash Cond", "Merge Cond", "Join Filter", "Index Cond")
+PLAN_LINES = 60  # số node tối đa của một cây kế hoạch gửi lên trang
+
+
+def plan_outline(node, analyze=False, depth=0, out=None):
+    """Cây kế hoạch (EXPLAIN FORMAT JSON) → danh sách node theo thứ tự duyệt, mỗi node một dict nhỏ để trang web vẽ:
+    d = độ sâu, t = loại node + bảng + chỉ mục, cost / rows = ước lượng của optimizer, ms / arows / loops = số đo thực tế
+    (chỉ có khi analyze), c = các điều kiện (Hash Cond, Index Cond, Filter...), j = node có điều kiện join, x = tên chỉ mục."""
+    if out is None:
+        out = []
+    if len(out) >= PLAN_LINES:
+        if out[-1].get("t") != "…":
+            out.append({"d": depth, "t": "…", "c": []})
+        return out
+    text = node.get("Node Type", "?")
+    if "Relation Name" in node:
+        text = text + " on " + node["Relation Name"]
+        alias = node.get("Alias")
+        if alias is not None and alias != node["Relation Name"]:
+            text = text + " " + alias
+    elif "CTE Name" in node:
+        text = text + " " + node["CTE Name"]
+    if "Index Name" in node:
+        text = text + " using " + node["Index Name"]
+    conditions = []
+    is_join = False
+    for key in CONDITION_KEYS:
+        if key in node:
+            value = str(node[key])
+            if len(value) > 160:
+                value = value[:157] + "..."
+            conditions.append(f"{key}: {value}")
+            if key in JOIN_KEYS and lambdatune.COND.search(value) is not None:
+                is_join = True
+    item = {"d": depth, "t": text, "cost": node.get("Total Cost"), "rows": node.get("Plan Rows"), "c": conditions,
+            "j": is_join, "x": node.get("Index Name")}
+    if analyze and "Actual Total Time" in node:
+        item["ms"] = node["Actual Total Time"]
+        item["arows"] = node.get("Actual Rows")
+        item["loops"] = node.get("Actual Loops")
+    out.append(item)
+    for child in node.get("Plans", []):
+        plan_outline(child, analyze, depth + 1, out)
+    return out
+
+
+def query_pairs(plan):
+    """Các cặp cột join mà riêng kế hoạch này góp vào V(p) (§3.2), giá trị lớn trước."""
+    pairs = []
+    for (a, b), value in sorted(join_values([plan]).items(), key=pair_value, reverse=True):
+        pairs.append({"a": a, "b": b, "v": value})
+    return pairs
 
 
 def variant_name(options):
@@ -293,7 +356,14 @@ class LoggedPG(PG):
     def execute(self, query, timeout=math.inf):
         name = QUERY_NAME.get(query, "?")
         self.job.check_stop()
-        self.job.emit("query_start", None, q=name, timeout=timeout)
+        # Kế hoạch PostgreSQL chọn lúc này (tham số và chỉ mục hiện có), đọc trước khi chạy nên không tính vào giờ đo
+        plan = None
+        if timeout >= 0.1:
+            try:
+                plan = plan_outline(self.explain(query))
+            except psycopg2.Error:
+                plan = None
+        self.job.emit("query_start", None, q=name, timeout=timeout, plan=plan)
         sec, ok = super().execute(query, timeout)
         self.job.check_stop()
         if ok:
@@ -334,8 +404,27 @@ class LoggedPG(PG):
         text = f"  PostgreSQL đã chạy lại sau {sec:.1f} s"
         if len(errors) > 0:
             text = text + f", {len(errors)} lệnh bị từ chối"
-        self.job.emit("config_applied", text, sec=sec, errors=errors)
+        self.job.emit("config_applied", text, sec=sec, errors=errors, active=self.active_settings(settings))
         return errors
+
+    def active_settings(self, settings):
+        """{tham số: [giá trị, đơn vị]} đang có hiệu lực (pg_settings) của các tham số vừa đặt, đọc sau khi khởi động lại."""
+        names = []
+        for cmd in settings:
+            match = SET_NAME.match(cmd)
+            if match is not None and match.group(1).lower() not in names:
+                names.append(match.group(1).lower())
+        if len(names) == 0:
+            return {}
+        listed = ", ".join("'" + name + "'" for name in names)  # tên chỉ gồm chữ, số, _ (SET_NAME)
+        try:
+            rows = self.sql(f"SELECT name, setting, unit FROM pg_settings WHERE name IN ({listed})", fetch=True)
+        except psycopg2.Error:
+            return {}
+        active = {}
+        for name, setting, unit in rows:
+            active[name] = [setting, unit]
+        return active
 
     def drop_indexes(self):
         super().drop_indexes()
@@ -401,7 +490,7 @@ def logged_explain_analyze(db, sql, timeout):
     sec = plan["Execution Time"] / 1000
     top = summarize_plan(plan["Plan"], 1)
     job.emit("analyze_end", f"  EXPLAIN ANALYZE {name}: {sec:.2f} s; toán tử tốn nhất: {top}", q=name, sec=sec,
-             ok=True, top=top)
+             ok=True, top=top, outline=plan_outline(plan["Plan"], analyze=True))
     return plan
 
 
@@ -457,6 +546,13 @@ def step_prompt(job, db, d1, budget):
     memory_gb, cores = machine()
     job.emit("machine", f"PostgreSQL chạy trên máy {memory_gb}GB RAM, {cores} nhân (hai số này được điền vào prompt)",
              memory=memory_gb, cores=cores)
+    # Cấu hình mặc định (run_job vừa RESET ALL), để trang web so với tham số LLM đề xuất
+    defaults = {}
+    for name, setting, unit, description in db.sql("SELECT name, setting, unit, short_desc FROM pg_settings",
+                                                   fetch=True):
+        defaults[name] = [setting, unit, description]
+    job.emit("pg_defaults", f"đọc pg_settings: {len(defaults)} tham số ở cấu hình mặc định (để so với đề xuất của LLM)",
+             settings=defaults)
 
     # §3.2: kế hoạch mặc định của optimizer cho từng truy vấn (EXPLAIN, không chạy truy vấn)
     plans = []
@@ -465,7 +561,7 @@ def step_prompt(job, db, d1, budget):
         plan = db.explain(sql)
         plans.append(plan)
         job.emit("explain", f"  EXPLAIN {name}: chi phí ước lượng {plan['Total Cost']:,.0f}", q=name,
-                 cost=plan["Total Cost"])
+                 cost=plan["Total Cost"], outline=plan_outline(plan), pairs=query_pairs(plan))
     V = join_values(plans)
     pairs = []
     for (a, b), value in sorted(V.items(), key=pair_value, reverse=True):
@@ -904,6 +1000,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(status())
         elif url.path == "/api/runs":
             self.send_json(list_runs())
+        elif url.path == "/api/queries":
+            self.send_json(QUERIES)  # SQL của 22 truy vấn, để trang web hiện cả khi xem lại lần chạy cũ
         elif url.path.startswith("/api/runs/"):
             self.send_saved(url.path[len("/api/runs/"):])
         elif url.path == "/api/events":
